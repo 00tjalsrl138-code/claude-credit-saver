@@ -37,7 +37,7 @@ def title_of(s):
 
 
 def load():
-    sessions = {}
+    sessions, seen = {}, {}      # seen: message id -> call, shared by all files (resumed/forked sessions copy old messages)
     for f in glob.glob(os.path.join(a.projects_dir, '*', '*.jsonl')):
         calls, first, entry, wake = [], None, None, False
         for ln in open(f, encoding='utf-8', errors='replace'):
@@ -55,8 +55,16 @@ def load():
             u = m.get('usage')
             if u and o.get('timestamp'):
                 t = datetime.datetime.fromisoformat(o['timestamp'].replace('Z', '+00:00'))
-                calls.append(dict(t=t, i=u.get('input_tokens', 0), cr=u.get('cache_read_input_tokens', 0),
-                                  cc=u.get('cache_creation_input_tokens', 0), out=u.get('output_tokens', 0), wake=wake))
+                tok = dict(i=u.get('input_tokens', 0), cr=u.get('cache_read_input_tokens', 0),
+                           cc=u.get('cache_creation_input_tokens', 0), out=u.get('output_tokens', 0))
+                mid = m.get('id')
+                if mid and mid in seen:      # same message logged again (one line per content block): keep the latest usage, count once
+                    seen[mid].update(tok)
+                else:
+                    call = dict(t=t, wake=wake, **tok)
+                    calls.append(call)
+                    if mid:
+                        seen[mid] = call
                 wake = False
         if calls:
             fs = first or ''
@@ -108,7 +116,8 @@ for un, k, v in inter:
         ov = max(0, x - a.cap)
         capped += units(dict(c, cr=max(0, c['cr'] - ov)))
         newtok += c['cc']
-    capped += math.ceil(newtok / 150000) * (a.cap * W_CR + 8000 * W_OUT + 30000 * a.wcc)   # compaction overhead (approx.)
+    if max(ctx) > a.cap:      # below the cap nothing is ever compacted, so there is no overhead
+        capped += math.ceil(newtok / 150000) * (a.cap * W_CR + 8000 * W_OUT + 30000 * a.wcc)   # compaction overhead (approx.)
     base = sorted(ctx)[min(2, len(ctx) - 1)]                                                 # ~first-call context of a fresh session
     fresh = sum(c['i'] + W_CR * base + a.wcc * c['cc'] + W_OUT * c['out'] for c in cs)
     tb, tc, tf = tb + un, tc + capped, tf + fresh
@@ -117,9 +126,12 @@ for un, k, v in inter:
 
 print('\n## 4. What would help (simulated on YOUR logs)')
 if tb:
-    print('  - auto-compact window %dk (settings key autoCompactWindow): %.0f%% fewer units in the sessions above (compaction overhead included)'
-          % (a.cap // 1000, 100 * (1 - tc / tb)))
-    print('  - a fresh session per task (UPPER bound, assumes a baseline context): %.0f%%' % (100 * (1 - tf / tb)))
+    def change(new):          # say the direction in words, so an increase never reads as a saving
+        d = round(100 * (new / tb - 1))
+        return '%d%% %s units' % (abs(d), 'more' if d > 0 else 'fewer') if d else 'no change in units'
+    print('  - auto-compact window %dk (settings key autoCompactWindow): %s in the sessions above (compaction overhead included)'
+          % (a.cap // 1000, change(tc)))
+    print('  - a fresh session per task (UPPER bound, assumes a baseline context): %s' % change(tf))
 if sch / T > 0.15:
     print('  - headless runs are %.0f%% of usage: run scripts/harden_scheduled_tasks.py (no boot catch-up, per-run budget cap) and cut frequency of jobs you do not need daily'
           % (100 * sch / T))
