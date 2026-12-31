@@ -18,6 +18,12 @@ ap.add_argument('--cap', type=int, default=200000, help='simulated auto-compact 
 ap.add_argument('--wcc', type=float, default=2.0, help='cache-creation weight (1h TTL ~2.0, 5m TTL ~1.25)')
 ap.add_argument('--projects-dir', default=os.path.expanduser('~/.claude/projects'))
 a = ap.parse_args()
+if not math.isfinite(a.hours) or a.hours < 0:
+    ap.error('--hours must be finite and nonnegative')
+if a.cap <= 0:
+    ap.error('--cap must be positive')
+if not math.isfinite(a.wcc) or a.wcc <= 0:
+    ap.error('--wcc must be finite and positive')
 W_OUT, W_CR = 5.0, 0.1
 
 
@@ -37,39 +43,64 @@ def title_of(s):
 
 
 def load():
-    sessions, seen = {}, {}      # seen: message id -> call, shared by all files (resumed/forked sessions copy old messages)
-    for f in glob.glob(os.path.join(a.projects_dir, '*', '*.jsonl')):
+    sessions, seen = {}, {}
+    skipped = 0
+    for f in sorted(glob.glob(os.path.join(a.projects_dir, '*', '*.jsonl'))):
         calls, first, entry, wake = [], None, None, False
-        for ln in open(f, encoding='utf-8', errors='replace'):
-            try:
-                o = json.loads(ln)
-            except Exception:
-                continue
-            m = o.get('message') if isinstance(o.get('message'), dict) else {}
-            if o.get('type') == 'user':
-                c = m.get('content')
-                s = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
-                if first is None:
-                    first, entry = s, o.get('entrypoint')
-                wake = ('task-notification' in s[:400]) or ('SYSTEM NOTIFICATION' in s[:400])
-            u = m.get('usage')
-            if u and o.get('timestamp'):
-                t = datetime.datetime.fromisoformat(o['timestamp'].replace('Z', '+00:00'))
-                tok = dict(i=u.get('input_tokens', 0), cr=u.get('cache_read_input_tokens', 0),
-                           cc=u.get('cache_creation_input_tokens', 0), out=u.get('output_tokens', 0))
-                mid = m.get('id')
-                if mid and mid in seen:      # same message logged again (one line per content block): keep the latest usage, count once
-                    seen[mid].update(tok)
-                else:
+        try:
+            stream = open(f, encoding='utf-8', errors='replace')
+        except OSError:
+            skipped += 1
+            continue
+        with stream:
+            for ln in stream:
+                try:
+                    o = json.loads(ln)
+                    if not isinstance(o, dict):
+                        raise ValueError('expected object')
+                    m = o.get('message') if isinstance(o.get('message'), dict) else {}
+                    if o.get('type') == 'user':
+                        c = m.get('content')
+                        s = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+                        # Tool results also have type=user. Preserve a pending
+                        # notification until the next distinct usage-bearing call.
+                        if first is None:
+                            first, entry = s, o.get('entrypoint')
+                        wake |= ('task-notification' in s[:400]) or ('SYSTEM NOTIFICATION' in s[:400])
+                    u = m.get('usage')
+                    if not u:
+                        continue
+                    if not isinstance(u, dict):
+                        raise ValueError('invalid usage')
+                    t = datetime.datetime.fromisoformat(o['timestamp'].replace('Z', '+00:00'))
+                    if t.tzinfo is None:
+                        t = t.replace(tzinfo=datetime.timezone.utc)
+                    tok = dict(i=u.get('input_tokens', 0), cr=u.get('cache_read_input_tokens', 0),
+                               cc=u.get('cache_creation_input_tokens', 0), out=u.get('output_tokens', 0))
+                    if any(type(n) is not int or n < 0 for n in tok.values()):
+                        raise ValueError('invalid token count')
+                    mid = m.get('id')
+                    if isinstance(mid, str) and mid:
+                        if mid in seen:
+                            # Streaming snapshots can be present in resumed/forked
+                            # logs. Choose the newest snapshot, without summing it.
+                            old = seen[mid]
+                            if (t, tok['out']) >= (old['t'], old['out']):
+                                old.update(tok, t=t)
+                            continue
                     call = dict(t=t, wake=wake, **tok)
                     calls.append(call)
-                    if mid:
+                    if isinstance(mid, str) and mid:
                         seen[mid] = call
-                wake = False
+                    wake = False
+                except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
+                    skipped += 1
         if calls:
             fs = first or ''
-            sched =('<command-message>' in fs[:300]) or entry == 'sdk-cli'   # headless `claude -p` / slash-command runs
+            sched = ('<command-message>' in fs[:300]) or entry == 'sdk-cli'
             sessions[f] = dict(calls=calls, sched=sched, first=title_of(fs))
+    if skipped:
+        print(f'warning: skipped {skipped} malformed records or unreadable files', file=sys.stderr)
     return sessions
 
 
@@ -83,6 +114,8 @@ allc = [c for v in S.values() for c in v['calls']]
 if not allc:
     sys.exit('no calls found')
 T = sum(units(c) for c in allc)
+if T == 0:
+    sys.exit('no nonzero usage found')
 
 print('# claude-credit-saver report (%s)' % ('last %gh' % a.hours if a.hours else 'all time'))
 print('calls: %d | sessions: %d | total weighted units: %.1fM (cache_read x0.1, cache_creation x%.2f, output x5)'
@@ -103,7 +136,7 @@ print('  headless or slash-command sessions: %d calls, %.1fM units = %.1f%%' % (
 print('  calls woken by background-task notifications: %d (%.1f%% of units)' % (len(wk), 100 * wku / T))
 
 print('\n## 3. Interactive sessions (largest first)')
-inter = sorted([(sum(units(c) for c in v['calls']), k, v) for k, v in S.items() if not v['sched']], key=lambda x: -x[0])[:6]
+inter = sorted([(sum(units(c) for c in v['calls']), k, v) for k, v in S.items() if not v['sched'] and sum(units(c) for c in v['calls']) > 0], key=lambda x: -x[0])[:6]
 tb = tc = tf = 0.0
 for un, k, v in inter:
     cs = v['calls']
@@ -119,7 +152,7 @@ for un, k, v in inter:
     if max(ctx) > a.cap:      # below the cap nothing is ever compacted, so there is no overhead
         capped += math.ceil(newtok / 150000) * (a.cap * W_CR + 8000 * W_OUT + 30000 * a.wcc)   # compaction overhead (approx.)
     base = sorted(ctx)[min(2, len(ctx) - 1)]                                                 # ~first-call context of a fresh session
-    fresh = sum(c['i'] + W_CR * base + a.wcc * c['cc'] + W_OUT * c['out'] for c in cs)
+    fresh = sum(units(dict(c, cr=min(c['cr'], max(0, base - c['i'] - c['cc'])))) for c in cs)
     tb, tc, tf = tb + un, tc + capped, tf + fresh
     print('  %-50s calls %5d | avg ctx %4dk | calls>cap %3d%% | %6.1fM units | cap sim %+4.0f%% | fresh-session bound %+4.0f%%'
           % (v['first'][:50], len(cs), avg // 1000, over, un / 1e6, -100 * (1 - capped / un), -100 * (1 - fresh / un)))
