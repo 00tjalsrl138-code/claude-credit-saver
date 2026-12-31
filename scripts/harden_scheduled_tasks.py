@@ -21,32 +21,43 @@ if os.name != 'nt':
 def ps(cmd):
     cmd = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ' + cmd      # non-English Windows consoles default to a legacy code page
     r = subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    if r.returncode:
+        sys.exit(r.stderr.strip() or 'PowerShell failed')
     return (r.stdout or '').strip()
 
 
 LIST = ("Get-ScheduledTask | ForEach-Object { $x=$_.Actions | Select-Object -First 1; "
-        "[pscustomobject]@{Name=$_.TaskName;Exec=$x.Execute;Args=$x.Arguments;Catch=[bool]$_.Settings.StartWhenAvailable} } | ConvertTo-Json -Compress")
+        "[pscustomobject]@{Path=$_.TaskPath;Name=$_.TaskName;Exec=$x.Execute;Args=$x.Arguments;Catch=[bool]$_.Settings.StartWhenAvailable} } | ConvertTo-Json -Compress")
 out = ps(LIST)
 tasks = json.loads(out) if out else []
 tasks = tasks if isinstance(tasks, list) else [tasks]
 hits = [t for t in tasks if t.get('Exec') and 'claude' in t['Exec'].lower() and ' -p' in (' ' + (t.get('Args') or ''))]
 print('scheduled tasks running `claude -p`: %d' % len(hits))
 for t in hits:
-    print('  %-34s catch-up=%s budget-flag=%s\n    %s %s' % (t['Name'], t['Catch'], 'max-budget-usd' in (t['Args'] or ''), t['Exec'], t['Args']))
+    print('  %-34s catch-up=%s budget-flag=%s\n    %s %s' % (t['Path'] + t['Name'], t['Catch'], 'max-budget-usd' in (t['Args'] or ''), t['Exec'], t['Args']))
 if not a.apply:
     print('\n(dry run) re-run with --apply to change them. A backup is written first.')
     sys.exit()
 
-bk = os.path.expanduser('~/.claude/credit-saver-backup-%s.json' % datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
-json.dump(hits, open(bk, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
+if not hits:
+    sys.exit()
+bk = os.path.expanduser('~/.claude/credit-saver-backup-%s.json' % datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+os.makedirs(os.path.dirname(bk), exist_ok=True)
+with open(bk, 'x', encoding='utf-8') as backup:
+    json.dump(hits, backup, indent=1, ensure_ascii=False)
 print('backup written:', bk)
 for t in hits:
-    name = t['Name'].replace("'", "''")
-    cmds = []
-    if not a.keep_catchup:
-        cmds.append("$t=Get-ScheduledTask -TaskName '%s'; $s=$t.Settings; $s.StartWhenAvailable=$false; Set-ScheduledTask -TaskName '%s' -Settings $s | Out-Null" % (name, name))
+    changes = []
+    if t['Catch'] and not a.keep_catchup:
+        changes.append("$task.Settings.StartWhenAvailable=$false")
     if 'max-budget-usd' not in (t.get('Args') or ''):
-        cmds.append("$x=(Get-ScheduledTask -TaskName '%s').Actions[0]; $x.Arguments=$x.Arguments + ' --max-budget-usd %g'; Set-ScheduledTask -TaskName '%s' -Action $x | Out-Null" % (name, a.budget, name))
-    if cmds:
-        ps('; '.join(cmds))
-        print('updated:', t['Name'])
+        changes.append("$task.Actions[0].Arguments += ' --max-budget-usd %g'" % a.budget)
+    if changes:
+        # Match literally, including names with wildcard characters.
+        path, name = (t[key].replace("'", "''") for key in ('Path', 'Name'))
+        ps("$ErrorActionPreference='Stop'; "
+           f"$matchesFound=@(Get-ScheduledTask | Where-Object {{ $_.TaskPath -eq '{path}' -and $_.TaskName -eq '{name}' }}); "
+           "if ($matchesFound.Count -ne 1) { throw 'Expected exactly one scheduled task' }; "
+           "$task=$matchesFound[0]; "
+           + '; '.join(changes) + "; Set-ScheduledTask -InputObject $task | Out-Null")
+        print('updated:', t['Path'] + t['Name'])
