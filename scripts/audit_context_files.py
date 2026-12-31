@@ -1,38 +1,51 @@
 #!/usr/bin/env python3
-"""claude-credit-saver / audit_context_files.py
-Lists the files that Claude Code loads into EVERY call (CLAUDE.md files and the memory index), their biggest sections, and an estimate of
-what moving rarely-used sections into on-demand .md files would save. Read-only.
+"""Estimate context-file sizes locally; project memory indexes are counted separately."""
+import argparse
+import glob
+import math
+import os
+from pathlib import Path
+import re
+import sys
 
-Usage: python audit_context_files.py [--tokens-per-char 0.7] [extra paths...]
-Defaults: ./CLAUDE.md, ~/.claude/CLAUDE.md, ~/.claude/projects/*/memory/MEMORY.md
-Rule of thumb: keep the always-loaded set under ~10k tokens; put workflows/reference in separate files and leave a 2-line pointer
-('read <file> when doing X') + the few invariants that must never be forgotten.
-"""
-import sys, os, glob, re, argparse
 sys.stdout.reconfigure(encoding='utf-8')
 ap = argparse.ArgumentParser()
 ap.add_argument('paths', nargs='*')
-ap.add_argument('--tokens-per-char', type=float, default=0.7, help='0.25 for English, ~0.6-0.9 for Korean/Japanese mixed markdown')
+ap.add_argument('--tokens-per-char', type=float, default=0.7,
+                help='0.25 for English, ~0.6-0.9 for Korean/Japanese mixed markdown')
 a = ap.parse_args()
-paths = a.paths or ['CLAUDE.md', os.path.expanduser('~/.claude/CLAUDE.md')] + glob.glob(os.path.expanduser('~/.claude/projects/*/memory/MEMORY.md'))
-tot_chars = 0
-rows = []
-for p in paths:
-    if not os.path.isfile(p):
-        continue
-    t = open(p, encoding='utf-8', errors='replace').read()
-    tot_chars += len(t)
-    secs = re.split(r'(?m)^(?=## )', t)
-    print('\n%s: %d chars ~ %dk tokens' % (p, len(t), len(t) * a.tokens_per_char / 1000))
-    for s in sorted(secs, key=len, reverse=True)[:5]:
-        print('   %6d chars  %s' % (len(s), s.split('\n', 1)[0][:70]))
-        rows.append(len(s))
-tok = tot_chars * a.tokens_per_char
-print('\nalways-loaded total: %d chars ~ %.0fk tokens (re-read on every call; cache reads weigh ~0.1, cache re-creation ~2)' % (tot_chars, tok / 1000))
-target = 10000
-if tok > target:
-    save = tok - target
-    print('moving down to ~%dk tokens would remove ~%.0fk tokens from EVERY call: -%.0f%% of a fresh ~95k-token session\'s per-call context.' % (target // 1000, save / 1000, 100 * save / 95000))
-    print('typical effect on total usage in long-session setups: a few percent (conversation growth dominates) - but it is free and lossless.')
+if not math.isfinite(a.tokens_per_char) or a.tokens_per_char <= 0:
+    ap.error('--tokens-per-char must be finite and positive')
+
+def measure(paths):
+    total = 0
+    seen = set()
+    for name in paths:
+        p = Path(name).expanduser().resolve()
+        if p in seen or not p.is_file():
+            continue
+        seen.add(p)
+        try:
+            content = p.read_text(encoding='utf-8', errors='replace')
+        except OSError as exc:
+            print(f'warning: {p}: {exc}', file=sys.stderr)
+            continue
+        total += len(content)
+        print(f'\n{p}: {len(content)} chars ~ {len(content) * a.tokens_per_char:,.0f} tokens')
+        for section in sorted(re.split(r'(?m)^(?=## )', content), key=len, reverse=True)[:5]:
+            print('   %6d chars  %s' % (len(section), section.split('\n', 1)[0][:70]))
+    print(f'\nEstimated total: {total * a.tokens_per_char:,.0f} tokens')
+    if total * a.tokens_per_char > 10000:
+        print(f'Approximate reduction to reach 10k: {total * a.tokens_per_char - 10000:,.0f} tokens')
+    return total
+
+if a.paths:
+    measure(a.paths)
 else:
-    print('already lean.')
+    measure(['CLAUDE.md', os.path.expanduser('~/.claude/CLAUDE.md')])
+    print('Current directory + user instructions estimate')
+    for path in sorted(glob.glob(os.path.expanduser('~/.claude/projects/*/memory/MEMORY.md'))):
+        measure([path])
+        print('Project memory index (separate estimate)')
+    print('\nReview the files relevant to your active project against the ~10k-token guideline.')
+    print('Other projects may load different instructions; actual context depends on Claude Code configuration.')

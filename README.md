@@ -29,16 +29,24 @@ Measured on the same logs:
 Output tokens - the thing most tips obsess over - were only 11%. And a bloated CLAUDE.md was **not** the main culprit either: conversation growth was.
 Priority that the numbers support: **1) shorter/fresh sessions, 2) auto-compact window, 3) scheduled-run hardening, 4) trimming always-loaded files.**
 
-## Use it
+## Install and use
+
+Requires Python 3.10 or later. Clone the repository and run commands from its root:
+
+```bash
+git clone https://github.com/00tjalsrl138-code/claude-credit-saver.git
+cd claude-credit-saver
+```
+
 
 ```bash
 python scripts/analyze.py --hours 24          # report + simulated savings on your logs
-python scripts/apply_settings.py              # dry run; add --apply to set autoCompactWindow (backup written)
+python scripts/apply_settings.py              # dry run; add --apply to set autoCompactWindow (unique backup written before changes)
 python scripts/audit_context_files.py        # sizes of CLAUDE.md / memory index, biggest sections, what trimming would save (read-only)
 python scripts/harden_scheduled_tasks.py      # Windows: list `claude -p` scheduled tasks; --apply = no boot catch-up + per-run budget cap
 ```
 
-As a Claude Code skill: copy `skills/credit-saver/` to `~/.claude/skills/credit-saver/` (keep `scripts/` reachable) and ask "why did my limit run out?"
+As a Claude Code skill: copy `skills/credit-saver/` to `~/.claude/skills/credit-saver/` (also copy `scripts/` to `~/.claude/scripts/` so the relative script path works) and ask "why did my limit run out?"
 
 ## How it differs from other tools (as of 2026-12-08, from their READMEs)
 
@@ -55,7 +63,29 @@ As a Claude Code skill: copy `skills/credit-saver/` to `~/.claude/skills/credit-
 None of the six READMEs describe a per-run budget for scheduled runs or the reboot catch-up burst. This repo does not replace the guards above
 (it does not read your live quota); it answers "what should I change?" and applies it.
 
+## Safety and testing
+
+The settings command previews changes by default. Use `--apply` to commit an
+update. Existing settings are backed up to a timestamped
+`settings.json.bak_credit_saver-*` file next to the settings file.
+To restore, close active Claude Code sessions and replace the settings file
+with the chosen backup. Use `--settings-file PATH` to preview or test a different file.
+
+Run the regression tests with `python -B -m unittest discover -s tests -v`.
+GitHub Actions runs the suite on Windows and Linux. Scheduler tests use
+mock PowerShell functions and run only on Windows.
+
 ## Limits (be honest)
+- The context audit estimates token counts using a character ratio.
+  Memory indexes for different projects are shown separately. Pass explicit
+  paths for the files relevant to a particular session.
+- Malformed log records are skipped with a warning. Repeated message IDs
+  retain the newest usage snapshot; session attribution uses the first
+  encountered file in sorted order.
+- The fresh-session estimate caps only cache reads using a small-context
+  baseline. It does not model changes to output or newly created cache tokens.
+- The analyzer covers top-level project session logs, not nested subagent logs.
+
 - Weighted units use public API price ratios. How the subscription limit weights cache reads/writes is **not documented** - read results as relative shares.
 - `--max-budget-usd` is a client-side estimate, not your subscription limit.
 - Sessions are classified as "headless" by the first message (`<command-message>`) or the `sdk-cli` entrypoint; check the printed counts against your own setup.
